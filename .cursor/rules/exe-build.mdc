@@ -1,0 +1,10 @@
+---
+description: Where to put Firestone Helper executables
+alwaysApply: true
+---
+
+# Exe output
+
+When asked to build the exe, and the user does not say otherwise, build the normal helper with `build/Firestone Helper by Grubatog v1.0.spec` and write it to `Release 1.0`.
+
+`dist` is only for the distribute build (`Firestone Helper by Grubatog v1.0 DIST.spec`). Do not put the normal exe in `dist`.

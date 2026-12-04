@@ -10,7 +10,7 @@ The program only sends keyboard and mouse commands to the game client. It only r
 
 ## This program is new
 
-The program is new, and so is the creator. Some issues may still come up.
+The program is new, and so is the creator. Some issues may still come up. Future development of the program is uncertain. Use it at your own discretion.
 
 If you find a bug, contact Grubatog in the Firestone Discord. Use debug/logging to make troubleshoot easier.
 

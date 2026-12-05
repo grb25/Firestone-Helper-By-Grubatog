@@ -1,0 +1,20 @@
+# Bytecode
+__pycache__/
+*.py[cod]
+
+# PyInstaller work files. Specs and the DIST bundle inputs stay tracked.
+build/**
+!build/*.spec
+!build/dist_bundle/
+!build/dist_bundle/**
+
+# Built programs stay on this machine. Rebuild them; do not commit them.
+dist/
+Release/
+
+# Screenshots the helper writes while debugging
+debug/
+
+# Icons the user uploads beside settings.json
+guardian_icon.png
+map_*_icon.png

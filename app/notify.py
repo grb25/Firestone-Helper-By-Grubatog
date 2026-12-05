@@ -11,7 +11,15 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+def _resource_root() -> Path:
+    """Frozen bundle root, or the repo root when the source lives in app/."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass)
+    return Path(__file__).resolve().parent.parent
+
+
+HERE = _resource_root()
 TEMPLATES = HERE / "templates"
 
 # Stacked battle-icon column on the 1280x800 battle screen.

@@ -49,7 +49,7 @@ APP_NAME = "Firestone Helper"
 INTRO_TITLE = "Grubatogs Firestone Helper v1.01"
 INTRO_TAGLINE = "The way idle games are meant to be played"
 INTRO_MS = 5000
-HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+HERE = notify.HERE
 
 
 def _dist_edition():
@@ -58,13 +58,13 @@ def _dist_edition():
 
 
 def _settings_file():
-    """Dev: next to main.py. Frozen EXE: %AppData% so it persists. DIST uses its own folder."""
+    """Dev: repo root, beside templates. Frozen EXE: %AppData%. DIST uses its own folder."""
     if getattr(sys, "frozen", False):
         root = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
         folder = root / ("FirestoneHelperDIST" if _dist_edition() else "FirestoneHelper")
         folder.mkdir(parents=True, exist_ok=True)
         return folder / "settings.json"
-    return Path(__file__).resolve().parent / "settings.json"
+    return HERE / "settings.json"
 
 POLL_SECONDS = 0.3
 AFTER_CLICK_SECONDS = 0.6

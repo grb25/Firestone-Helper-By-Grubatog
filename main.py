@@ -46,7 +46,7 @@ import temple
 import upgrades
 
 APP_NAME = "Firestone Helper"
-INTRO_TITLE = "Grubatogs Firestone Helper v1.0"
+INTRO_TITLE = "Grubatogs Firestone Helper v1.01"
 INTRO_TAGLINE = "The way idle games are meant to be played"
 INTRO_MS = 5000
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -68,6 +68,7 @@ def _settings_file():
 
 POLL_SECONDS = 0.3
 AFTER_CLICK_SECONDS = 0.6
+NEXT_MILESTONE_CLICK_WAIT = 0.8  # before each x1 click while seeking Next milestone
 REPEAT_CLICK_SECONDS = 0.03
 USER_MOUSE_PAUSE_SECONDS = 1.0
 GRABBED_MOUSE_PAUSE_SECONDS = 3.0
@@ -1420,6 +1421,7 @@ class Worker(threading.Thread):
         self._empower_icon_absent = False
         self._empower_absent_reads = 0
         self._empower_hold_logged = False
+        self._empower_crystal_before_target = False
         self._push_more_until = None
         self._flow = (None, "")    # (toggle, log label) of the running sequence; idle until one starts
         self._next_icon_scan = 0.0
@@ -1816,6 +1818,8 @@ class Worker(threading.Thread):
                 parts.append(f"empower in {self._empower_countdown_label()}")
             elif self._push_more_until is not None:
                 parts.append(f"push more in {self._push_more_countdown_label()}")
+            elif self._empower_crystal_before_target:
+                parts.append("temple crystal up, waiting for the level stop")
             elif self._empower_wait_gap:
                 parts.append("waiting for the temple icon")
             elif self.autoplay_empower_on:
@@ -2240,23 +2244,23 @@ class Worker(threading.Thread):
         )
 
     def _reset_empower_after_level_jump(self, previous, level, win):
-        """A confirmed jump of more than STUCK_NEAR_LAST clears the empower countdown.
+        """A confirmed jump of more than STUCK_NEAR_LAST clears a running countdown.
 
         Push more, when that option is on, starts again in the same step.
+        Empower being on does not by itself require the crystal to leave and return.
+        A gap that is already waiting is left as it is, including a crystal seen earlier.
         """
-        reset = bool(
-            self.autoplay_empower_on or self._empower_until is not None or self._empower_wait_gap
-        )
+        countdown = self._empower_until is not None
         push = self._push_mode_on()
-        if not reset and not push:
+        if not countdown and not push and not self._empower_wait_gap:
             return
         bits = [f"level jumped from {previous} to {level}"]
-        if reset:
+        if countdown:
             bits.append("empower timer reset")
         if push:
             bits.append("automatic play push activated")
         msg = "Automatic Play: " + ", ".join(bits)
-        if reset:
+        if countdown:
             self._arm_empower_icon_wait(msg)
             self._cancel_empower_wait()
         else:
@@ -2317,9 +2321,9 @@ class Worker(threading.Thread):
                 return None
         return False
 
-    def _begin_stay(self, stop):
+    def _begin_stay(self, stop, img=None):
         self._level_locked = True
-        self._next_temple_check = 0.0
+        self._release_preseen_crystal(img, include_visible=False)
         self.report("log", f"Automatic Play: staying at level {stop}")
 
     def _set_stuck_level(self, value):
@@ -2352,12 +2356,12 @@ class Worker(threading.Thread):
         self._stuck_count = 0
         self._stuck_since = None
         self._stuck_reached = True
-        self._next_temple_check = 0.0
         self.report(
             "log",
             f"Automatic Play: level {level} is within {STUCK_NEAR_LAST} of last stuck {last}, "
             f"new stuck {level}, looking for empower",
         )
+        self._release_preseen_crystal(img, include_visible=False)
         return True
 
     def _maybe_stuck_back(self, win, img, level, box):
@@ -2366,6 +2370,15 @@ class Worker(threading.Thread):
             return
         if self._stuck_first_pending:
             self._stuck_first_pending = False
+            if self._crystal_hold_blocks_shortcut(img):
+                self._stuck_last = level
+                self._stuck_count = 1
+                self._stuck_since = time.monotonic()
+                self.report(
+                    "log",
+                    "Automatic Play: temple crystal still up, confirming stuck before the next empower",
+                )
+                return
             if self._accept_nearby_stuck(win, img, level, box):
                 return
         now = time.monotonic()
@@ -2428,7 +2441,7 @@ class Worker(threading.Thread):
         self._stuck_count = 0
         self._stuck_since = time.monotonic()
         self._stuck_reached = True
-        self._next_temple_check = 0.0
+        self._release_preseen_crystal(img, include_visible=True)
         self.report("log", f"Automatic Play: marked stuck level {stuck_at}, now {current}")
         self.report("level", current)
 
@@ -2476,7 +2489,7 @@ class Worker(threading.Thread):
         confirmed = self._read_level_twice(win, img, suffix=" before stay")
         if confirmed is None or confirmed[0] != stop:
             return
-        self._begin_stay(stop)
+        self._begin_stay(stop, confirmed[3])
 
     def _empower_countdown_label(self):
         """Minutes only while a countdown is running. Otherwise waiting, or none."""
@@ -2510,8 +2523,56 @@ class Worker(threading.Thread):
         self._empower_icon_absent = False
         self._empower_absent_reads = 0
         self._empower_hold_logged = False
+        self._empower_crystal_before_target = False
         self._next_temple_check = 0.0
         self.report("log", why)
+
+    def _crystal_visible(self, img):
+        return (
+            img is not None and not isinstance(img, str)
+            and bool(temple.find_temple_icon(img))
+        )
+
+    def _note_crystal_before_target(self, img):
+        """Crystal showed while stop/stuck was not reached yet. It still counts once they are."""
+        if (self._empower_target_reached() or self._empower_crystal_before_target
+                or self._stuck_first_pending):
+            return
+        if not self._crystal_visible(img):
+            return
+        self._empower_crystal_before_target = True
+        self.report(
+            "log",
+            "Automatic Play: temple crystal found before the level stop, "
+            "it will count once that stop is reached",
+        )
+
+    def _crystal_hold_blocks_shortcut(self, img):
+        """Don't treat the post-empower screen as a new stuck while that same crystal is up.
+
+        The next real stuck count can still start the countdown.
+        """
+        if not self.autoplay_empower_on or not self._empower_wait_gap:
+            return False
+        if (self._empower_until is not None or self._empower_icon_absent
+                or self._empower_crystal_before_target):
+            return False
+        return self._crystal_visible(img)
+
+    def _release_preseen_crystal(self, img=None, include_visible=False):
+        """A crystal seen before this stop may start the countdown."""
+        seen = self._empower_crystal_before_target
+        visible = self._crystal_visible(img)
+        if not seen and visible and (include_visible or self._empower_icon_absent):
+            seen = True
+        self._empower_crystal_before_target = False
+        if seen and self._empower_until is None and self._empower_wait_gap:
+            self._drop_empower_icon_wait()
+            self.report(
+                "log",
+                "Automatic Play: counting the temple crystal that was already up",
+            )
+        self._next_temple_check = 0.0
 
     def _note_temple_icon_absent(self, img):
         """Record that the crystal left. A later appearance may start the countdown.
@@ -2524,7 +2585,7 @@ class Worker(threading.Thread):
             return
         if temple.find_temple_icon(img):
             self._empower_absent_reads = 0
-            if not self._empower_hold_logged:
+            if self._empower_target_reached() and not self._empower_hold_logged:
                 self._empower_hold_logged = True
                 self.report(
                     "log",
@@ -2641,7 +2702,9 @@ class Worker(threading.Thread):
         """Every 60s: if the crystal is up, start the wait and open it with E.
 
         Only after Stop at level or Stop when stuck has been reached.
-        After an empower, the crystal must leave and show again first.
+        A crystal found before that stop still counts.
+        After an empower, that same crystal does not start another countdown
+        until it has left, or until a later stuck/stop is confirmed.
         The battle icon is never clicked.
         """
         if not self.autoplay_on.is_set() or not self.autoplay_empower_on:
@@ -2654,14 +2717,22 @@ class Worker(threading.Thread):
         if img is not None and not isinstance(img, str):
             icon = temple.find_temple_icon(img)
         if self._empower_wait_gap:
-            if not self._empower_icon_absent:
+            if icon and self._empower_crystal_before_target:
+                self._empower_crystal_before_target = False
+                self._drop_empower_icon_wait()
+                self.report(
+                    "log",
+                    "Automatic Play: counting the temple crystal that was already up",
+                )
+            elif not self._empower_icon_absent:
                 self._note_temple_icon_absent(img)
                 return False
-            if not icon:
+            elif not icon:
                 return False
-            self._empower_wait_gap = False
-            self._empower_icon_absent = False
-            self._empower_hold_logged = False
+            else:
+                self._empower_wait_gap = False
+                self._empower_icon_absent = False
+                self._empower_hold_logged = False
         elif not icon:
             return False
         mins = int(self.autoplay_empower_mins or 0)
@@ -2844,6 +2915,7 @@ class Worker(threading.Thread):
             if snap is not None and not isinstance(snap, str) and upgrades.is_next_milestone(snap):
                 self.report("log", f"{label}: Next milestone after {n} click(s)")
                 return
+            self.stopped.wait(NEXT_MILESTONE_CLICK_WAIT)
             if not self._step_click(UPGRADE_X1_CLICK, "Upgrade x1", pause=False):
                 return
             self.report("log", f"{label}: Upgrade x1 {n + 1}")
@@ -3064,6 +3136,8 @@ class Worker(threading.Thread):
             if gap_while_busy and icons_hud and now >= self._next_temple_check:
                 self._next_temple_check = now + EMPOWER_SCAN_SECONDS
                 self._note_temple_icon_absent(img)
+                if not self._empower_target_reached():
+                    self._note_crystal_before_target(img)
         if (self.autoplay_on.is_set() and self.autoplay_empower_on
                 and self._push_more_until is None):
             if self._empower_until is not None:
@@ -3085,8 +3159,11 @@ class Worker(threading.Thread):
                             return POLL_SECONDS
             elif now >= self._next_temple_check:
                 self._next_temple_check = now + EMPOWER_SCAN_SECONDS
-                if icons_hud and self._check_temple_empower(win, img):
-                    return POLL_SECONDS
+                if icons_hud:
+                    if not self._empower_target_reached():
+                        self._note_crystal_before_target(img)
+                    elif self._check_temple_empower(win, img):
+                        return POLL_SECONDS
 
         if (self.autoplay_on.is_set() and self._push_more_until is not None
                 and time.monotonic() >= self._push_more_until):
@@ -6059,10 +6136,13 @@ class Worker(threading.Thread):
         self.report("status", f"Pirate's Price: {text}")
 
     def _run_pirates_price(self, win, icon):
-        """Click the chest, Claim the green button, then X back to battle.
+        """Click the chest, Claim one green button, then X back to battle.
 
         The claim is looked for in the bottom strip first, then anywhere on
-        the screen. No claim means return to battle and ignore the icon for an hour.
+        the screen. No claim means slide the prize row right and look again,
+        up to five times. One claim is enough: click it and return, without
+        sliding back. Still no claim means return to battle and ignore the
+        icon for an hour.
         """
         if not self.pirates_price_on.is_set() or not icon:
             return
@@ -6095,6 +6175,22 @@ class Worker(threading.Thread):
             _, claim = self._wait_for(pirates_price.find_claim_on_screen, 3)
             if claim:
                 self.report("log", f"Pirate's Price: Claim on screen at {claim}")
+        if not claim:
+            for n in range(1, pirates_price.SLIDE_TIMES + 1):
+                if not self._flow[0].is_set() or self.stopped.is_set():
+                    return
+                self.report(
+                    "log",
+                    f"Pirate's Price: no green Claim, sliding right ({n}/{pirates_price.SLIDE_TIMES})",
+                )
+                self._pirates_price_step("sliding right")
+                self._slide_map(*pirates_price.SLIDE_GRAB, pirates_price.SLIDE_DX)
+                _, claim = self._wait_for(pirates_price.find_claim_in_box, 3)
+                if not claim:
+                    _, claim = self._wait_for(pirates_price.find_claim_on_screen, 2)
+                if claim:
+                    self.report("log", f"Pirate's Price: Claim at {claim}")
+                    break
         if claim:
             self._pirates_price_step("clicking Claim")
             if not self._step_click(claim, "Claim", pause=False):

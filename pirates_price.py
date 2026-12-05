@@ -1,4 +1,8 @@
-"""Pirate's Price: battle-icon chest, green Claim, then X back to battle."""
+"""Pirate's Price: battle-icon chest, green Claim, then X back to battle.
+
+No green Claim on the open screen means slide the prize row right and
+look again, up to five times. One Claim is enough; do not slide back.
+"""
 
 import numpy as np
 
@@ -11,6 +15,10 @@ CLAIM_BOX = (250, 600, 1265, 675)
 SCREEN = (0, 0, 1280, 800)
 TITLE_AREA = (250, 40, 1100, 200)
 CLOSE_AREA = (1100, 0, 1280, 140)
+# Drag left on the prize cards (slide right). Stay above the Claim strip.
+SLIDE_GRAB = (1050, 450)
+SLIDE_DX = -650
+SLIDE_TIMES = 5
 
 
 def _orange(r, g, b):

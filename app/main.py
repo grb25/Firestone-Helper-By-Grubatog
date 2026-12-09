@@ -46,7 +46,7 @@ import temple
 import upgrades
 
 APP_NAME = "Firestone Helper"
-INTRO_TITLE = "Grubatogs Firestone Helper v1.01"
+INTRO_TITLE = "Grubatogs Firestone Helper v1.02"
 INTRO_TAGLINE = "The way idle games are meant to be played"
 INTRO_MS = 5000
 HERE = notify.HERE
@@ -73,6 +73,7 @@ REPEAT_CLICK_SECONDS = 0.03
 USER_MOUSE_PAUSE_SECONDS = 1.0
 GRABBED_MOUSE_PAUSE_SECONDS = 3.0
 OPEN_RETRY_SECONDS = 5.0
+UPGRADE_HARD_FAIL_PAUSE = 120.0  # hard search 3 found no greens: skip buying
 ICON_SCAN_SECONDS = 15.0     # fallback / level check, not the p1/p2 hunts
 ICON_SCAN_P1_SECONDS = 5.0
 ICON_SCAN_P2_SECONDS = 45.0
@@ -1436,6 +1437,7 @@ class Worker(threading.Thread):
         self._next_level_check = 0.0
         self._next_upgrade_check = 0.0
         self._upgrade_open_fails = 0
+        self._upgrade_button_xy = None  # hard-search hit; dropped when the helper exits
         self.stopped = threading.Event()
         self.halted = threading.Event()
         self._run_id = 0
@@ -2893,7 +2895,7 @@ class Worker(threading.Thread):
         if not self._work_alive():
             return
         if visible:
-            if not self._step_click(upgrades.OPEN_BUTTON_CLICK, "Upgrades button", pause=False):
+            if not self._step_click(self._upgrade_button_point(), "Upgrades button", pause=False):
                 return
             self.stopped.wait(0.6)
             win, img = self._snapshot()
@@ -3269,6 +3271,77 @@ class Worker(threading.Thread):
             self._next_upgrade_check = time.monotonic() + self._upgrade_interval()
         return POLL_SECONDS
 
+    def _upgrade_button_point(self):
+        """Upgrades-button click. A hard-search hit replaces the fixed point until exit."""
+        if self._upgrade_button_xy:
+            return self._upgrade_button_xy
+        return upgrades.OPEN_BUTTON_CLICK
+
+    def _upgrades_use_open_panel(self, win, img):
+        """Panel is open. Buy greens, or wait out the normal upgrade interval."""
+        self._upgrade_open_fails = 0
+        self._next_open_attempt = 0.0
+        buttons = upgrades.find_green_upgrades(img)
+        if buttons:
+            self.report("status", "Buying upgrades")
+            return self._buy_greens(win, img, buttons)
+        self._next_upgrade_check = time.monotonic() + self._upgrade_interval()
+        return POLL_SECONDS
+
+    def _upgrades_hard_search(self):
+        """5s open retry failed. Wait, then search a wider area, then assume it is open."""
+        if not self.upgrades_on.is_set() or self.stopped.is_set():
+            return POLL_SECONDS
+        self.report("log", "Upgrades button hard search 1/3")
+        self.report("status", "Upgrades button hard search 1/3")
+        self.stopped.wait(1.0)
+        if not self.upgrades_on.is_set() or self.stopped.is_set():
+            return POLL_SECONDS
+        win, img = self._snapshot()
+        if win is None or img is None or isinstance(img, str):
+            return POLL_SECONDS
+        if upgrades.panel_open(upgrades.find_buttons(img)):
+            return self._upgrades_use_open_panel(win, img)
+
+        self.report("log", "Upgrades button hard search 2/3")
+        self.report("status", "Upgrades button hard search 2/3")
+        found = upgrades.find_open_button(img)
+        if found:
+            x, y = found
+            self._upgrade_button_xy = (int(x), int(y))
+            self.report("log", f"Upgrades button at {int(x)}, {int(y)}")
+            if self._click(win, x, y, "Upgrades button", "hard search"):
+                self._upgrade_open_fails = 0
+                self._next_open_attempt = time.monotonic() + OPEN_RETRY_SECONDS
+                return 1.0
+            return POLL_SECONDS
+
+        self.report("log", "Upgrades button hard search 3/3")
+        self.report("status", "Upgrades button hard search 3/3")
+        self.report("log", "Assume the panel is open")
+        self.report("status", "Assume the panel is open")
+        x, y = self._upgrade_button_point()
+        if not self._click(win, x, y, "Upgrades button", "hard search"):
+            return POLL_SECONDS
+        self.stopped.wait(1.0)
+        if not self.upgrades_on.is_set() or self.stopped.is_set():
+            return POLL_SECONDS
+        win, img = self._snapshot()
+        if win is None or img is None or isinstance(img, str):
+            return POLL_SECONDS
+        buttons = upgrades.find_green_upgrades(img)
+        if buttons:
+            self._upgrade_open_fails = 0
+            self._next_open_attempt = 0.0
+            self.report("status", "Buying upgrades")
+            return self._buy_greens(win, img, buttons)
+        self.report("log", "Upgrades: no green buttons, pausing 2 minutes")
+        self.report("status", "Upgrades paused for 2 minutes")
+        self._upgrade_open_fails = 0
+        self._next_open_attempt = 0.0
+        self._next_upgrade_check = time.monotonic() + UPGRADE_HARD_FAIL_PAUSE
+        return POLL_SECONDS
+
     def _upgrades_esc_to_battle(self, why):
         """Press ESC until the battle HUD is back, then resume upgrades."""
         self.report("log", f"Upgrades: {why}, ESC until battle")
@@ -3292,11 +3365,11 @@ class Worker(threading.Thread):
             self.report("status", "Waiting for the Upgrades panel to open")
             return max(POLL_SECONDS, wait)
         if autoplay and self._upgrade_open_fails >= 1:
-            return self._upgrades_esc_to_battle("could not open upgrades")
+            return self._upgrades_hard_search()
         if not on_battle:
             self.report("status", "Not on the battle screen")
             return POLL_SECONDS
-        x, y = upgrades.OPEN_BUTTON_CLICK
+        x, y = self._upgrade_button_point()
         if self._click(win, x, y, "Upgrades button", "panel closed"):
             self._next_open_attempt = time.monotonic() + OPEN_RETRY_SECONDS
             if autoplay:

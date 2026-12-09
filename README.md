@@ -4,7 +4,7 @@ A helper for the Firestone idle game, made by Grubatog.
 
 It is made for the Windows Steam and Epic clients. Run the game **windowed at 1280×800**.
 
-The standalone .EXE is built into the Release folder on this machine. It is not stored in git.
+The current program is `Release/Firestone Helper by Grubatog v1.02.exe`.
 
 Before you rely on mapping, open **Map placement** inside the program and match the in-game map to the picture shown there.
 

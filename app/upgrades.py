@@ -19,6 +19,8 @@ MIN_GREEN_PER_ROW = 8
 OPEN_BUTTON_AREA = (910, 700, 990, 760)
 OPEN_BUTTON_TIGHT = (935, 720, 963, 746)
 OPEN_BUTTON_CLICK = (940, 740)
+# Wider bottom-bar search used when the fixed click does not open the panel.
+HARD_SEARCH_AREA = (800, 680, 1111, 787)
 MILESTONE_AREA = (970, 705, 1133, 735)   # "Next milestone" on the x1 button
 
 MIN_FILL_PER_ROW = 60    # buttons are ~160-175 px wide; text and coins break up the fill
@@ -134,12 +136,19 @@ def find_green_upgrades(img):
     return buttons
 
 
+def find_open_button(img, area=None):
+    """Center of the upgrades-button picture inside area, or None."""
+    if img is None or isinstance(img, str):
+        return None
+    return notify.find_in_area(
+        img, "upgrades_arrow", area or HARD_SEARCH_AREA,
+        min_score=0.38, scales=(0.7, 0.8, 0.9, 1.0, 1.1, 1.2), step=1,
+    )
+
+
 def open_button_visible(img):
     """True when the purple upgrade button is visible on the battle HUD."""
-    if notify.find_in_area(
-        img, "upgrades_arrow", OPEN_BUTTON_AREA,
-        min_score=0.38, scales=(0.7, 0.8, 0.9, 1.0, 1.1, 1.2), step=1,
-    ) is not None:
+    if find_open_button(img, OPEN_BUTTON_AREA) is not None:
         return True
     r, g, b = _channels(img, OPEN_BUTTON_TIGHT)
     return float(_is_purple(r, g, b).mean()) > 0.10

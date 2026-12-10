@@ -18,8 +18,7 @@ MIN_GREEN_PER_ROW = 8
 # Tight box is 26px tall, same as the template — expand so a 1px shift still matches.
 OPEN_BUTTON_AREA = (910, 700, 990, 760)
 OPEN_BUTTON_TIGHT = (935, 720, 963, 746)
-OPEN_BUTTON_CLICK = (940, 740)
-# Wider bottom-bar search used when the fixed click does not open the panel.
+# Wider bottom-bar search used when sending U does not open the panel.
 HARD_SEARCH_AREA = (800, 680, 1111, 787)
 MILESTONE_AREA = (970, 705, 1133, 735)   # "Next milestone" on the x1 button
 

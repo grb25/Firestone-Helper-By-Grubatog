@@ -46,7 +46,7 @@ import temple
 import upgrades
 
 APP_NAME = "Firestone Helper"
-INTRO_TITLE = "Grubatogs Firestone Helper v1.03"
+INTRO_TITLE = "Grubatogs Firestone Helper v1.04"
 INTRO_TAGLINE = "The way idle games are meant to be played"
 INTRO_MS = 5000
 HERE = notify.HERE
@@ -81,7 +81,6 @@ TANK_SKIP_NO_CLAIM_SECONDS = 1 * 60 * 60  # skip hunting tank when Claim was mis
 PIRATE_PRICE_SKIP_SECONDS = 1 * 60 * 60      # no green Claim: ignore the icon
 EMPOWER_SCAN_SECONDS = 60.0  # temple crystal
 UPGRADE_IDLE_SECONDS = 15.5  # after a scan with no green upgrades
-SKILL3_CLICK = (750, 750)    # skill 3 on the upgrades panel
 IDLE_SECONDS = 2.0           # screenshot cadence when nothing is due
 BAD_ICON_SECONDS = 20.0      # skip an icon that just opened the wrong screen
 MAX_MISSION_ATTEMPTS = 3
@@ -547,6 +546,7 @@ ACCEL_FREE_SECONDS = 180             # Free appears at 3:00 left on a research s
 SAFE_CURSOR_POS = (0, 0)             # game client pixel, top-left corner of the game
 MAP_CLOCK_MIN_SECONDS = 1            # accept 00:00:01 .. 06:00:00
 MAP_CLOCK_MAX_SECONDS = 6 * 3600
+MAP_CLOCK_RETRY_PAUSE = 5 * 60       # after 10 bad clock reads, wait before searching again
 MAP_MISSION_MAX_SECONDS = 9 * 3600   # top quest never over 9h
 MAP_MISSION_AGREE_SECONDS = 60       # agreeing reads must match within 1 min
 MAP_MISSION_LONG_SECONDS = 2 * 3600  # 2h–9h needs four agreeing reads, not two
@@ -1540,6 +1540,7 @@ class Worker(threading.Thread):
         self._map_v10_full_search = False
         self._accel_retry_until = 0.0
         self._map_accel_retry_until = 0.0
+        self._map_timer_pause_until = 0.0
         self._map_mission_accel_retry_until = 0.0
         self._map_mission_grab_pause_until = 0.0
         self._grab_timer_saw_number = False
@@ -1730,7 +1731,8 @@ class Worker(threading.Thread):
                 wait = self.map_accel_ends_at - ACCEL_FREE_SECONDS - time.time()
                 due.append(now + max(0.0, wait))
             else:
-                due.append(now + max(0.0, self._map_accel_retry_until - now))
+                wake = max(self._map_accel_retry_until, self._map_timer_pause_until)
+                due.append(now + max(0.0, wake - now))
         if self._map_mission_accel_active():
             pause = max(
                 0.0,
@@ -2941,7 +2943,7 @@ class Worker(threading.Thread):
         if not self._work_alive():
             return
         if visible:
-            if not self._step_click(self._upgrade_button_point(), "Upgrades button", pause=False):
+            if not self._step_open_upgrades():
                 return
             self.stopped.wait(0.6)
             win, img = self._snapshot()
@@ -3004,6 +3006,7 @@ class Worker(threading.Thread):
         self._failsafe_retry = False
         self._accel_retry_until = 0.0
         self._map_accel_retry_until = 0.0
+        self._map_timer_pause_until = 0.0
         self._map_mission_accel_retry_until = 0.0
         self._map_mission_grab_pause_until = 0.0
         flag = self._flow[0] if self._flow else None
@@ -3156,8 +3159,12 @@ class Worker(threading.Thread):
             self._run_accel_free()
             return POLL_SECONDS
 
+        map_clock_paused = (
+            not self.map_accel_ends_at
+            and time.monotonic() < self._map_timer_pause_until)
         if (self._map_accel_active()
                 and time.monotonic() >= self._map_accel_retry_until
+                and not map_clock_paused
                 and (self._map_accel_due() or not self.map_accel_ends_at)):
             self._run_map_accel_free()
             return POLL_SECONDS
@@ -3232,9 +3239,9 @@ class Worker(threading.Thread):
         if (self.upgrades_on.is_set() and skill3_every is not None
                 and time.monotonic() >= self._next_skill3_click
                 and icons_hud):
-            if self._click(win, SKILL3_CLICK[0], SKILL3_CLICK[1], "skill 3", "upgrades"):
+            if self._send_key(win, capture.VK_3, context="upgrades"):
                 if self.log_skill3_clicks:
-                    self.report("log_skill3", "Clicking skill 3")
+                    self.report("log_skill3", "Sending 3")
             self._next_skill3_click = time.monotonic() + skill3_every
             return POLL_SECONDS
 
@@ -3317,11 +3324,25 @@ class Worker(threading.Thread):
             self._next_upgrade_check = time.monotonic() + self._upgrade_interval()
         return POLL_SECONDS
 
-    def _upgrade_button_point(self):
-        """Upgrades-button click. A hard-search hit replaces the fixed point until exit."""
+    def _send_key(self, win, vk, log=None, context=None):
+        """Focus the game and tap vk. False when the user is using the mouse."""
+        if self._user_is_busy():
+            if context:
+                self.report("status", self._user_busy_message(context))
+            return False
+        hwnd = getattr(win, "hwnd", None) if win is not None else None
+        capture.press_key(vk, hwnd)
+        self._note_action()
+        if log:
+            self.report("log", log)
+        return True
+
+    def _open_upgrades_button(self, win, context):
+        """Open Upgrades. Click a hard-search hit; otherwise send U."""
         if self._upgrade_button_xy:
-            return self._upgrade_button_xy
-        return upgrades.OPEN_BUTTON_CLICK
+            x, y = self._upgrade_button_xy
+            return self._click(win, x, y, "Upgrades button", context)
+        return self._send_key(win, capture.VK_U, log="Upgrades: sending U", context=context)
 
     def _upgrades_use_open_panel(self, win, img):
         """Panel is open. Buy greens, or wait out the normal upgrade interval."""
@@ -3335,7 +3356,7 @@ class Worker(threading.Thread):
         return POLL_SECONDS
 
     def _upgrades_hard_search(self):
-        """5s open retry failed. Wait, then search a wider area, then assume it is open."""
+        """5s open retry failed. Wait, then search a wider area, then send U."""
         if not self.upgrades_on.is_set() or self.stopped.is_set():
             return POLL_SECONDS
         self.report("log", "Upgrades button hard search 1/3")
@@ -3364,10 +3385,7 @@ class Worker(threading.Thread):
 
         self.report("log", "Upgrades button hard search 3/3")
         self.report("status", "Upgrades button hard search 3/3")
-        self.report("log", "Assume the panel is open")
-        self.report("status", "Assume the panel is open")
-        x, y = self._upgrade_button_point()
-        if not self._click(win, x, y, "Upgrades button", "hard search"):
+        if not self._open_upgrades_button(win, "hard search"):
             return POLL_SECONDS
         self.stopped.wait(1.0)
         if not self.upgrades_on.is_set() or self.stopped.is_set():
@@ -3415,8 +3433,7 @@ class Worker(threading.Thread):
         if not on_battle:
             self.report("status", "Not on the battle screen")
             return POLL_SECONDS
-        x, y = self._upgrade_button_point()
-        if self._click(win, x, y, "Upgrades button", "panel closed"):
+        if self._open_upgrades_button(win, "panel closed"):
             self._next_open_attempt = time.monotonic() + OPEN_RETRY_SECONDS
             if autoplay:
                 self._upgrade_open_fails += 1
@@ -3854,10 +3871,38 @@ class Worker(threading.Thread):
         return self._map_clock_valid(self._map_remain())
 
     def _commit_map_timer(self, remain):
+        self._map_timer_pause_until = 0.0
         self.map_accel_ends_at = time.time() + max(0, remain)
         self._map_timer_grabbed_at = time.monotonic()
         self._push_map_timer()
         self.report("accel", f"Map: new missions in {self._fmt_mmss(remain)}")
+
+    def _map_clock_seen(self, remain, text):
+        """What the last clock OCR pass actually returned."""
+        text = " ".join((text or "").split())
+        if len(text) > 60:
+            text = text[:57] + "..."
+        if text:
+            return f'"{text}"'
+        if remain is not None:
+            seconds = max(0, int(round(remain)))
+            mins, secs = divmod(seconds, 60)
+            hours, mins = divmod(mins, 60)
+            return f"{hours}:{mins:02d}:{secs:02d}"
+        return "nothing"
+
+    def _pause_map_clock_search(self):
+        """10 bad reads: leave the New missions clock alone for 5 minutes."""
+        self._map_timer_pause_until = time.monotonic() + MAP_CLOCK_RETRY_PAUSE
+        self.report(
+            "accel",
+            "Map: clock not found, pausing for 5 minutes before retrying",
+        )
+        self.report(
+            "log",
+            "*ADJUSTING the map a little bit might help "
+            "(clock location with solid background)",
+        )
 
     def reset_map_timer(self):
         """Debug: force remaining to 00:00:00 so the clock is unlocked for a re-read."""
@@ -3868,11 +3913,12 @@ class Worker(threading.Thread):
         self._push_map_mission_timer()
         self.report("accel", "Mapping: top quest timer reset to 00:00")
 
-    def _sync_map_timer(self, img, reread=False):
+    def _sync_map_timer(self, img, reread=False, pause_on_fail=True):
         """Read 'New missions in'. Keep a valid 00:00:01-06:00:00 clock until 00:00 or Free.
 
-        Outside that range (or 00:00:00), retry up to 10 times, 3s apart, until three
+        Outside that range (or unreadable), retry up to 10 times, 3s apart, until three
         readings share hours and tens of minutes; store the latest of those.
+        If all 10 fail, pause clock searches for 5 minutes.
         """
         if img is None or isinstance(img, str):
             return None
@@ -3880,23 +3926,29 @@ class Worker(threading.Thread):
             remain = self._map_remain()
             self.report("accel", f"Map: clock locked {self._fmt_mmss(remain)}")
             return remain
-        remain = mapping.read_refresh_timer(img)
+        if not reread and time.monotonic() < self._map_timer_pause_until:
+            return None
+        remain, text = mapping.read_refresh_clock(img)
         if self._map_clock_valid(remain):
             self._commit_map_timer(remain)
             return remain
         matches = []
+        seen_remain, seen_text = remain, text
         for attempt in range(2, 11):
             self.report(
                 "accel",
-                f"Map: clock not 00:00:01-06:00:00, retry {attempt}/10 in 3s",
+                f"Map: clock read {self._map_clock_seen(seen_remain, seen_text)}, "
+                f"retry {attempt}/10 in 3s",
             )
             self.stopped.wait(3.0)
             if self.stopped.is_set():
                 return None
             _, img = self._snapshot()
             if img is None or isinstance(img, str):
+                seen_remain, seen_text = None, ""
                 continue
-            remain = mapping.read_refresh_timer(img)
+            remain, text = mapping.read_refresh_clock(img)
+            seen_remain, seen_text = remain, text
             if not self._map_clock_valid(remain):
                 continue
             matches.append(remain)
@@ -3911,7 +3963,14 @@ class Worker(threading.Thread):
                 )
                 self._commit_map_timer(latest)
                 return latest
-        self.report("accel", "Map: clock not read after 10 tries")
+        if pause_on_fail:
+            self._pause_map_clock_search()
+        else:
+            self.report(
+                "accel",
+                f"Map: clock read {self._map_clock_seen(seen_remain, seen_text)} "
+                "after 10 tries",
+            )
         return None
 
     def _accel_due_slot(self):
@@ -4078,8 +4137,7 @@ class Worker(threading.Thread):
             self._map_accel_retry_until = time.monotonic() + 20
             return
         if not _on_battle(img):
-            if not self._close_until_battle(
-                    self._find_any_close, "Map accel", timeout=8.0, max_clicks=None):
+            if not self._esc_until_battle("Map accel"):
                 self._map_accel_retry_until = time.monotonic() + 20
                 return
 
@@ -4098,7 +4156,7 @@ class Worker(threading.Thread):
             _, img = self._snapshot()
             remain = None
             if img is not None and not isinstance(img, str):
-                remain = self._sync_map_timer(img, reread=True)
+                remain = self._sync_map_timer(img, reread=True, pause_on_fail=False)
             if remain is None or remain < MAP_SPECIAL_SEARCH_LO:
                 self._commit_map_timer(MAP_CLOCK_MAX_SECONDS)
             self._long_type_skip = {}
@@ -4107,21 +4165,19 @@ class Worker(threading.Thread):
                 self.report("log", "Mapping: after Free, starting map search")
                 self._run_mapping(after_free=True)
                 return
-            self._close_until_battle(
-                mapping.find_close_button, "Map accel",
-                still_open=mapping.is_map_screen, max_clicks=None)
+            self._esc_until_battle("Map accel")
             return
         self.report("accel", "Map: no Free button")
         self._sync_map_timer(img)
         remain = self._map_remain() if self.map_accel_ends_at else None
-        if remain is not None and remain > ACCEL_FREE_SECONDS:
+        if time.monotonic() < self._map_timer_pause_until and not self.map_accel_ends_at:
+            self._map_accel_retry_until = self._map_timer_pause_until
+        elif remain is not None and remain > ACCEL_FREE_SECONDS:
             self.report("accel", f"Map: {self._fmt_mmss(remain)}, waiting for 3:00")
             self._map_accel_retry_until = 0.0
         else:
             self._map_accel_retry_until = time.monotonic() + 20
-        self._close_until_battle(
-            mapping.find_close_button, "Map accel",
-            still_open=mapping.is_map_screen, max_clicks=None)
+        self._esc_until_battle("Map accel")
 
     def _step_click(self, point, what, pause=True):
         """Click a step of the running sequence, waiting out mouse use. False on timeout or toggle off.
@@ -4157,6 +4213,40 @@ class Worker(threading.Thread):
             self._track_user_input()
         self.report("log", f"{label}: gave up clicking the {what}")
         return False
+
+    def _step_send_key(self, vk, what):
+        """Send a key during a sequence, waiting out mouse use. False on timeout or toggle off."""
+        flag, label = self._flow
+        if flag is None:
+            return False
+        deadline = time.monotonic() + STEP_CLICK_TIMEOUT
+        while time.monotonic() < deadline:
+            if not self._work_alive():
+                return False
+            if label == "Accelerated" and not self.research_on.is_set():
+                return False
+            if label == "Map accel" and not self._map_accel_active():
+                return False
+            if label == "Map missions" and not self._map_mission_accel_active():
+                return False
+            if self.idle_pause_on and self._user_is_busy():
+                deadline = time.monotonic() + STEP_CLICK_TIMEOUT
+                self.stopped.wait(0.15)
+                continue
+            win, _ = self._snapshot()
+            if win is not None and self._send_key(win, vk):
+                self.report("log", f"{label}: sending {what}")
+                return True
+            self.stopped.wait(0.15)
+            self._track_user_input()
+        self.report("log", f"{label}: gave up sending {what}")
+        return False
+
+    def _step_open_upgrades(self):
+        """Open Upgrades during a sequence. Click a hard-search hit; otherwise send U."""
+        if self._upgrade_button_xy:
+            return self._step_click(self._upgrade_button_xy, "Upgrades button", pause=False)
+        return self._step_send_key(capture.VK_U, "U")
 
     def _close_until_battle(self, find_x, label, timeout=8.0, pause=False,
                             still_open=None, min_clicks=0, max_clicks=None):
@@ -8276,7 +8366,7 @@ class App:
             highlightthickness=1, highlightbackground=ACCENT_DIM, highlightcolor=ACCENT,
         )
         self._make_check(
-            skill3_row, "Click 3rd skill every", self._skill3_on,
+            skill3_row, "Send 3 every", self._skill3_on,
             command=self._skill3_options_changed,
         ).pack(side="left")
         every_entry.pack(side="left", padx=(6, 6))

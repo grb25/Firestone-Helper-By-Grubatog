@@ -139,13 +139,20 @@ def _rank_list_blue(r, g, b):
     return (b > 200) & (r < 80) & (g > 90) & (g < 170)
 
 
-def read_refresh_timer(img):
-    """Seconds until new missions, from the bottom-left 'New missions in' clock."""
+def read_refresh_clock(img):
+    """(seconds or None, OCR text) for the bottom-left 'New missions in' clock."""
     try:
         lines = ocr.read_lines(img, REFRESH_TIMER_AREA)
     except Exception:
-        return None
-    return _parse_seconds(" ".join(text for text, _ in lines))
+        return None, ""
+    text = " ".join(part for part, _ in lines).strip()
+    return _parse_seconds(text), text
+
+
+def read_refresh_timer(img):
+    """Seconds until new missions, from the bottom-left 'New missions in' clock."""
+    seconds, _text = read_refresh_clock(img)
+    return seconds
 
 
 def find_accel_free(img):

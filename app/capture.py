@@ -415,7 +415,9 @@ def click_and_return(sx, sy, abort_if_moved=True, fast=False, restore=True):
 
 
 VK_ESCAPE = 0x1B
+VK_3 = 0x33
 VK_E = 0x45
+VK_U = 0x55
 VK_M = 0x4D
 KEYEVENTF_KEYUP = 0x0002
 

@@ -46,7 +46,7 @@ import temple
 import upgrades
 
 APP_NAME = "Firestone Helper"
-INTRO_TITLE = "Grubatogs Firestone Helper v1.05"
+INTRO_TITLE = "Grubatogs Firestone Helper v1.06"
 INTRO_TAGLINE = "The way idle games are meant to be played"
 INTRO_MS = 5000
 HERE = notify.HERE

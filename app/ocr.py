@@ -29,8 +29,8 @@ def _get_engine():
     return engine
 
 
-def read_lines(img, area, scale=SCALE):
-    """Return [(text, (x0, y0, x1, y1))] for each text line inside area (image coords)."""
+def _scan(img, area, scale):
+    """Run Windows OCR. Returns (x0, y0, scale, raw lines)."""
     if not AVAILABLE:
         raise RuntimeError("Windows OCR packages missing: pip install -r requirements.txt")
     x0, y0, x1, y1 = area
@@ -45,8 +45,14 @@ def read_lines(img, area, scale=SCALE):
     async def recognize():
         return await engine.recognize_async(bitmap)
 
+    return x0, y0, scale, asyncio.run(recognize()).lines
+
+
+def read_lines(img, area, scale=SCALE):
+    """Return [(text, (x0, y0, x1, y1))] for each text line inside area (image coords)."""
+    x0, y0, scale, raw_lines = _scan(img, area, scale)
     lines = []
-    for line in asyncio.run(recognize()).lines:
+    for line in raw_lines:
         rects = [w.bounding_rect for w in line.words]
         if not rects:
             continue
@@ -60,4 +66,26 @@ def read_lines(img, area, scale=SCALE):
         if not text:
             continue
         lines.append((text, (int(lx0), int(ly0), int(lx1), int(ly1))))
+    return lines
+
+
+def read_word_lines(img, area, scale=SCALE):
+    """Return [[(text, (x0, y0, x1, y1)), ...], ...] words grouped by OCR line."""
+    x0, y0, scale, raw_lines = _scan(img, area, scale)
+    lines = []
+    for line in raw_lines:
+        words = []
+        for w in line.words:
+            text = (w.text or "").strip()
+            if not text:
+                continue
+            r = w.bounding_rect
+            words.append((text, (
+                int(r.x / scale + x0),
+                int(r.y / scale + y0),
+                int((r.x + r.width) / scale + x0),
+                int((r.y + r.height) / scale + y0),
+            )))
+        if words:
+            lines.append(words)
     return lines

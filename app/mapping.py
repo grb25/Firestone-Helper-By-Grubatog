@@ -275,11 +275,56 @@ def find_claim_popup(img):
     return None
 
 
+def _plain_word(text):
+    return (text or "").lower().strip(".,!:;\"'`")
+
+
+def _start_mission_words(words):
+    """Box around the words Start and mission. Restart and Start time do not count."""
+    for i, (text, box) in enumerate(words):
+        if _plain_word(text) != "start":
+            continue
+        if i + 1 >= len(words) or not _plain_word(words[i + 1][0]).startswith("mission"):
+            continue
+        mission = words[i + 1][1]
+        return (
+            min(box[0], mission[0]), min(box[1], mission[1]),
+            max(box[2], mission[2]), max(box[3], mission[3]),
+        )
+    return None
+
+
+def _overlaps(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _solid_start_button(img, box):
+    """True when those words sit on a green pill. Green lettering on the panel does not."""
+    x0, y0, x1, y1 = (int(v) for v in box)
+    pad = 8
+    area = (
+        max(0, x0 - pad), max(0, y0 - pad),
+        min(img.width, x1 + pad), min(img.height, y1 + pad),
+    )
+    if area[2] - area[0] < 8 or area[3] - area[1] < 8:
+        return False
+    r, g, b = _crop(_rgb(img), area)
+    green = _okay_green(r, g, b)
+    if float(green.mean()) <= 0.33:
+        return False
+    found = blobs(green, area[:2], min_w=80, min_h=28)
+    return any(_overlaps(box, blob) for blob in found)
+
+
 def find_start_button(img):
-    """The green "Start mission" button of a mission popup, found by its text."""
-    for text, box in ocr.read_lines(img, POPUP_AREA):
-        name = text.lower()
-        if "start" in name and "speed" not in name:
+    """Green Start mission pill. Click the two words, and only on a solid green button."""
+    try:
+        lines = ocr.read_word_lines(img, POPUP_AREA)
+    except Exception:
+        return None
+    for words in lines:
+        box = _start_mission_words(words)
+        if box and _solid_start_button(img, box):
             return center(box)
     return None
 
@@ -287,11 +332,12 @@ def find_start_button(img):
 def is_busy_mission_popup(img):
     """True if the pin opened an in-progress popup (red Cancel, not green Start)."""
     try:
-        blob = " ".join(text.lower() for text, _ in ocr.read_lines(img, POPUP_AREA))
+        lines = ocr.read_word_lines(img, POPUP_AREA)
     except Exception:
         return False
-    if "start mission" in blob or ("start" in blob and "cancel" not in blob):
+    if any(_start_mission_words(words) for words in lines):
         return False
+    blob = " ".join(text.lower() for words in lines for text, _ in words)
     return "cancel" in blob or "in progress" in blob or "speed up" in blob
 
 

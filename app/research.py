@@ -780,6 +780,8 @@ def read_nodes(img):
 
 def wanted_name(key, custom=None):
     """OCR search string for a named or user-added research, or None."""
+    if isinstance(key, str) and key.endswith("#2"):
+        key = key[:-2]
     name = NAMED_RESEARCHES.get(key)
     if name:
         return name

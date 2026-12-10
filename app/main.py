@@ -46,7 +46,7 @@ import temple
 import upgrades
 
 APP_NAME = "Firestone Helper"
-INTRO_TITLE = "Grubatogs Firestone Helper v1.02"
+INTRO_TITLE = "Grubatogs Firestone Helper v1.03"
 INTRO_TAGLINE = "The way idle games are meant to be played"
 INTRO_MS = 5000
 HERE = notify.HERE
@@ -473,7 +473,8 @@ OPTION_HELP = {
     ),
     "startup_esc": (
         "Send ESC",
-        "Press ESC this many times to clear popups before startup check. Only runs "
+        "Press ESC this many times to clear popups before startup check. "
+        "If a red X dialog is still open afterwards, click it. Only runs "
         "if Startup check is ticked.",
     ),
     "startup_help_clicks": (
@@ -766,17 +767,27 @@ RESEARCH_OPTIONS = [
     ("top", "Top of right-most column"),
     ("middle", "Middle of right-most column"),
     ("bottom", "Bottom of right-most column"),
-    ("rightmost_level", "Right-most column (static)"),
     ("rightmost_move", "Right-most column (move)"),
+    ("rightmost_level", "Right-most column (static)"),
     ("level", "Lowest level (static)"),
+    ("level_move", "Lowest level (move)"),
 ]
 RESEARCH_LABELS = dict(RESEARCH_OPTIONS)
 RESEARCH_KEYS = {key for key, _ in RESEARCH_OPTIONS}
-PINNED_RESEARCH = ("rightmost_level", "rightmost_move", "level")
-PINNED_RESEARCH_SET = set(PINNED_RESEARCH)
+# Strategy rows stay gold. They can be removed, and each premade can be listed twice.
+YELLOW_RESEARCH = frozenset({"rightmost_move", "rightmost_level", "level", "level_move"})
+RESEARCH_COPY_LIMIT = 2
+
+
+def research_base_key(key):
+    """Drop the second-copy suffix so behavior and labels follow the premade."""
+    if isinstance(key, str) and key.endswith("#2"):
+        return key[:-2]
+    return key if isinstance(key, str) else ""
 
 
 def research_label(key, settings=None):
+    key = research_base_key(key)
     if key in RESEARCH_LABELS:
         return RESEARCH_LABELS[key]
     custom = (settings or {}).get("research_custom") if isinstance(settings, dict) else None
@@ -784,7 +795,7 @@ def research_label(key, settings=None):
         name = custom.get(key)
         if isinstance(name, str) and name.strip():
             return name.strip()
-    return key
+    return key or ""
 
 
 def _clean_research_custom(raw):
@@ -800,11 +811,47 @@ def _clean_research_custom(raw):
     return custom
 
 
-def _ensure_pinned_research(order):
-    cleaned = list(order)
-    for key in PINNED_RESEARCH:
-        if key not in cleaned:
-            cleaned.append(key)
+def _research_instance_key(order, base, limit):
+    """Next free slot for this premade, or None when the list already has `limit`."""
+    used = {item for item in order if research_base_key(item) == base}
+    if len(used) >= limit:
+        return None
+    if base not in used:
+        return base
+    second = f"{base}#2"
+    if second not in used:
+        return second
+    return None
+
+
+def _clean_research_order(order, allowed):
+    """Keep known researches, at most two of each premade, and give copies unique keys."""
+    if not isinstance(order, list):
+        return []
+    cleaned = []
+    seen = set()
+    counts = {}
+    for key in order:
+        base = research_base_key(key)
+        if not base or base not in allowed:
+            continue
+        limit = RESEARCH_COPY_LIMIT if base in RESEARCH_KEYS else 1
+        if counts.get(base, 0) >= limit:
+            continue
+        if base in RESEARCH_KEYS and isinstance(key, str) and key.endswith("#2"):
+            instance = f"{base}#2"
+        else:
+            instance = base
+        if instance in seen:
+            if limit < 2:
+                continue
+            other = f"{base}#2" if instance == base else base
+            if other in seen:
+                continue
+            instance = other
+        seen.add(instance)
+        counts[base] = counts.get(base, 0) + 1
+        cleaned.append(instance)
     return cleaned
 
 
@@ -876,8 +923,7 @@ def load_settings():
         if old in RESEARCH_KEYS and old not in order:
             order.append(old)
     allowed = RESEARCH_KEYS | set(custom)
-    settings["research_order"] = _ensure_pinned_research(
-        [key for key in order if key in allowed])
+    settings["research_order"] = _clean_research_order(order, allowed)
     settings.pop("research_focus", None)
     settings.pop("improved_ui_clarity", None)
     settings["advanced_logging"] = bool(settings.get("advanced_logging"))
@@ -3542,6 +3588,7 @@ class Worker(threading.Thread):
             return pick.center, f"{pick.name} {pick.level}/{pick.max_level}"
 
         def view_pick(key):
+            key = research_base_key(key)
             if research.wanted_name(key, self.research_custom):
                 pick, why = self._named_pick(tree(), key, exclude)
                 if pick:
@@ -3566,9 +3613,12 @@ class Worker(threading.Thread):
                 if pick:
                     return pick.center, f"{pick.name} {pick.level}/{pick.max_level} (lowest level, static)"
                 return None, "level"
+            if key == "level_move":
+                return None, None
             return None, None
 
         def slide_pick(key, why):
+            key = research_base_key(key)
             if research.wanted_name(key, self.research_custom):
                 label = research_label(key, {"research_custom": self.research_custom})
                 if why:
@@ -3599,6 +3649,17 @@ class Worker(threading.Thread):
                 return None, None
             if key == "level":
                 self.report("log", "Research: no readable lowest-level node")
+                return None, None
+            if key == "level_move":
+                pick = self._pick_after_column_slides(
+                    research.pick_lowest_level, exclude, refresh_tree,
+                    "lowest level")
+                if pick:
+                    return pick.center, (f"{pick.name} {pick.level}/{pick.max_level} "
+                                         "(lowest level, move)")
+                if not self.research_on.is_set() or self.stopped.is_set():
+                    return None, None
+                self.report("log", "Research: no lowest-level node after slides")
                 return None, None
             return None, None
 
@@ -6614,13 +6675,31 @@ class Worker(threading.Thread):
             self.stopped.wait(STARTUP_ESC_WAIT)
         return True
 
+    def _startup_close_red_x(self, img):
+        """After the ESC burst, click the dialog red X when it is showing."""
+        close = startup.find_dialog_close(img)
+        if not close:
+            self.report("log", "Startup: no red X")
+            return True
+        self.report("log", f"Startup: red X at {close}")
+        if not self._step_click(close, "startup close", pause=False):
+            return False
+        self.stopped.wait(STARTUP_ESC_WAIT)
+        return True
+
     def _run_startup_check(self, win, img):
-        """ON-button gate: optional ESC burst and help clicks, then Beer startup icons."""
+        """ON-button gate: optional ESC burst, red X, and help clicks, then Beer startup icons."""
         run = threading.Event()
         run.set()
         self._flow = (run, "Startup")
         if self.startup_esc_on:
             if not self._startup_esc_burst(win):
+                return
+            win, img = self._snapshot()
+            if isinstance(img, str) or img is None:
+                self.report("log", "Startup: window lost, stopping")
+                return
+            if not self._startup_close_red_x(img):
                 return
             win, img = self._snapshot()
             if isinstance(img, str) or img is None:
@@ -8069,6 +8148,17 @@ class App:
         return False
 
     def _on_mousewheel(self, event):
+        menu = getattr(self, "_premade_popup", None)
+        if menu is not None:
+            widget = event.widget
+            while widget is not None:
+                if widget is menu:
+                    canvas = getattr(self, "_premade_canvas", None)
+                    if canvas is not None:
+                        canvas.yview_scroll(int(-event.delta / 120), "units")
+                    return "break"
+                widget = getattr(widget, "master", None)
+            self._close_premade_menu()
         if self._over_log(event.widget):
             if getattr(self, "log", None) is not None:
                 self.log.yview_scroll(int(-event.delta / 120), "units")
@@ -9281,6 +9371,14 @@ class App:
             return False
 
     def _on_option_popup_click(self, event):
+        premade = getattr(self, "_premade_popup", None)
+        if premade is not None:
+            inside = self._popup_contains_point(premade, event.x_root, event.y_root)
+            btn = getattr(self, "_premade_btn", None)
+            if btn is not None and self._popup_contains_point(btn, event.x_root, event.y_root):
+                inside = True
+            if not inside:
+                self._close_premade_menu()
         menu = getattr(self, "_long_pin_menu", None)
         if menu is not None and time.monotonic() >= self._popup_ignore_until:
             inside = False
@@ -10709,11 +10807,20 @@ class App:
         )
         custom_entry.pack(side="left", fill="x", expand=True, padx=(0, 4), ipady=2)
         custom_entry.bind("<Return>", lambda _e: self._add_custom_research())
+        self._premade_popup = None
+        self._premade_canvas = None
+        self._premade_btn = tk.Button(
+            add_row, text="Pre\n\u25be", command=self._toggle_premade_menu,
+            font=("Segoe UI", 6, "bold"), bg=PANEL_BTN, fg=GOLD,
+            activebackground=PANEL_BTN_ACTIVE, activeforeground=GOLD, relief="flat",
+            bd=0, cursor="hand2", pady=0, padx=1, width=4, justify="center",
+        )
+        self._premade_btn.pack(side="left", padx=(0, 4))
         tk.Button(
             add_row, text="+ Add", command=self._add_custom_research,
-            font=("Segoe UI", 9, "bold"), bg=PANEL_BTN, fg=GOLD,
+            font=("Segoe UI", 7, "bold"), bg=PANEL_BTN, fg=GOLD,
             activebackground=PANEL_BTN_ACTIVE, activeforeground=GOLD, relief="flat",
-            bd=0, cursor="hand2", pady=2, padx=8,
+            bd=0, cursor="hand2", pady=0, padx=2,
         ).pack(side="left")
         self._accel_on = tk.BooleanVar(value=bool(self.settings.get("accelerated_research")))
         self._make_check(
@@ -11216,6 +11323,7 @@ class App:
             self._refresh_toggle(MAP_KEY)
 
     def toggle_options(self):
+        self._close_premade_menu()
         if self.options_frame.winfo_ismapped():
             self.options_frame.pack_forget()
             self.options_btn.configure(text="Research options  \u25b8")
@@ -11300,8 +11408,8 @@ class App:
             self.root.after_idle(self._fit_window)
 
     def _make_order_row(self, key):
-        pinned = key in PINNED_RESEARCH_SET
-        color = GOLD if pinned else FG
+        yellow = research_base_key(key) in YELLOW_RESEARCH
+        color = GOLD if yellow else FG
         row = tk.Frame(self.order_box, bg=PANEL_BG, cursor="fleur")
         grip = tk.Label(
             row, text="\u2630", bg=PANEL_BG, fg=color, font=("Segoe UI", 9),
@@ -11316,11 +11424,10 @@ class App:
         buttons = [
             ("\u25b2", lambda k=key: self._nudge_research(k, -1)),
             ("\u25bc", lambda k=key: self._nudge_research(k, 1)),
+            ("\u00d7", lambda k=key: self._remove_research_key(k)),
         ]
-        if not pinned:
-            buttons.append(("\u00d7", lambda k=key: self._remove_research_key(k)))
+        btn_fg = color if yellow else ACCENT
         for text, cmd in buttons:
-            btn_fg = color if pinned else ACCENT
             tk.Button(
                 row, text=text, command=cmd, font=("Segoe UI", 8), bg=PANEL_BTN, fg=btn_fg,
                 activebackground=PANEL_BTN_ACTIVE, activeforeground=btn_fg, relief="flat",
@@ -11328,13 +11435,13 @@ class App:
             ).pack(side="right", padx=1)
         for widget in (row, grip, label):
             widget.bind("<ButtonPress-1>", lambda e, k=key: self._order_drag_start(e, k))
-        self._order_rows[key] = {"row": row, "label": label, "grip": grip, "pinned": pinned}
+        self._order_rows[key] = {"row": row, "label": label, "grip": grip, "yellow": yellow}
 
     def _row_bg(self, key, bg):
         info = self._order_rows.get(key)
         if not info:
             return
-        color = GOLD if info.get("pinned") else FG
+        color = GOLD if info.get("yellow") else FG
         for part in ("row", "label", "grip"):
             info[part].configure(bg=bg)
         info["label"].configure(fg=color)
@@ -11373,16 +11480,107 @@ class App:
             return
         self._row_bg(key, PANEL_BG)
 
-    def _add_research(self, key):
-        if key in self.settings["research_order"]:
+    def _close_premade_menu(self):
+        menu = getattr(self, "_premade_popup", None)
+        self._premade_popup = None
+        self._premade_canvas = None
+        if menu is None:
             return
-        self.settings["research_order"].append(key)
-        self._make_order_row(key)
-        self._pack_order_row(key)
-        self._renumber_order_rows(highlight=key)
+        try:
+            menu.destroy()
+        except tk.TclError:
+            pass
+
+    def _toggle_premade_menu(self):
+        if getattr(self, "_premade_popup", None) is not None:
+            self._close_premade_menu()
+            return
+        self._open_premade_menu()
+
+    def _open_premade_menu(self):
+        """Floating list. A native menu never shows on this borderless window."""
+        self._close_premade_menu()
+        host = getattr(self, "_chrome", None)
+        btn = getattr(self, "_premade_btn", None)
+        if host is None or btn is None:
+            return
+        menu = tk.Frame(
+            host, bg=PANEL_BG, highlightthickness=1,
+            highlightbackground=ACCENT_DIM, highlightcolor=ACCENT_DIM,
+        )
+        inner = tk.Frame(menu, bg=PANEL_BG)
+        order = self.settings["research_order"]
+        premades = [(key, label) for key, label in RESEARCH_OPTIONS if key in YELLOW_RESEARCH]
+        for key, label in premades:
+            count = sum(1 for item in order if research_base_key(item) == key)
+            full = count >= RESEARCH_COPY_LIMIT
+            fg = MUTED if full else (GOLD if key in YELLOW_RESEARCH else FG)
+            text = f"{label} ({count}/{RESEARCH_COPY_LIMIT})" if count else label
+            tk.Button(
+                inner, text=text, anchor="w",
+                command=None if full else (lambda k=key: self._pick_premade(k)),
+                state="disabled" if full else "normal",
+                font=("Segoe UI", 8), bg=PANEL_BG, fg=fg, disabledforeground=MUTED,
+                activebackground=PANEL_BTN_ACTIVE, activeforeground=fg,
+                relief="flat", bd=0, highlightthickness=0,
+                cursor="arrow" if full else "hand2", padx=8, pady=1,
+            ).pack(fill="x")
+        inner.update_idletasks()
+        req_w = max(inner.winfo_reqwidth(), 150)
+        req_h = inner.winfo_reqheight()
+        host.update_idletasks()
+        btn_y = btn.winfo_rooty() - host.winfo_rooty()
+        below = host.winfo_height() - (btn_y + btn.winfo_height())
+        above = btn_y
+        avail = max(40, max(below, above) - 4)
+        open_up = req_h > below and above > below
+        height = min(req_h, avail)
+        if req_h > height:
+            canvas = tk.Canvas(
+                menu, bg=PANEL_BG, highlightthickness=0, bd=0,
+                height=height, width=req_w,
+            )
+            canvas.pack()
+            canvas.create_window((0, 0), window=inner, anchor="nw", width=req_w)
+            canvas.configure(scrollregion=(0, 0, req_w, req_h))
+            self._premade_canvas = canvas
+        else:
+            inner.pack(fill="x")
+            self._premade_canvas = None
+        menu.update_idletasks()
+        x = btn.winfo_rootx() - host.winfo_rootx()
+        width = menu.winfo_reqwidth()
+        if x + width > host.winfo_width():
+            x = max(0, host.winfo_width() - width - 2)
+        if open_up:
+            y = btn_y - menu.winfo_reqheight()
+        else:
+            y = btn_y + btn.winfo_height()
+        menu.place(x=max(0, x), y=max(0, y))
+        menu.lift()
+        self._premade_popup = menu
+
+    def _pick_premade(self, key):
+        self._close_premade_menu()
+        self._add_research(key)
+
+    def _add_research(self, key):
+        base = research_base_key(key)
+        order = self.settings["research_order"]
+        limit = RESEARCH_COPY_LIMIT if base in RESEARCH_KEYS else 1
+        instance = _research_instance_key(order, base, limit)
+        if instance is None:
+            if limit > 1:
+                self.write_log(
+                    f"Research list: {research_label(base, self.settings)} is already on the list twice")
+            return
+        order.append(instance)
+        self._make_order_row(instance)
+        self._pack_order_row(instance)
+        self._renumber_order_rows(highlight=instance)
         self._commit_research_order()
-        self._schedule_unhighlight(key)
-        self.write_log(f"Research list: added {research_label(key, self.settings)}")
+        self._schedule_unhighlight(instance)
+        self.write_log(f"Research list: added {research_label(instance, self.settings)}")
         if getattr(self, "options_frame", None) is not None and self.options_frame.winfo_ismapped():
             self.root.after_idle(self._fit_window)
 
@@ -11407,10 +11605,6 @@ class App:
         lowered = label.lower()
         for key, name in RESEARCH_OPTIONS:
             if name.lower() == lowered or key.replace("_", " ") == lowered:
-                if key in PINNED_RESEARCH_SET:
-                    self.write_log("Research list: that item is always on the list")
-                    self.custom_research_var.set("")
-                    return
                 self.custom_research_var.set("")
                 self._add_research(key)
                 return
@@ -11426,9 +11620,6 @@ class App:
         self._add_research(key)
 
     def _remove_research_key(self, key):
-        if key in PINNED_RESEARCH_SET:
-            self.write_log("Research list: that item cannot be removed")
-            return
         order = self.settings["research_order"]
         if key not in order:
             return

@@ -93,6 +93,16 @@ def green_buttons(buttons):
     return [(x, y) for x, y, is_green in buttons if is_green]
 
 
+def upgrade_slots(img):
+    """One click point per upgrade row, top first. Typically 7."""
+    slots = []
+    for x, y, _is_green in find_buttons(img):
+        if slots and abs(y - slots[-1][1]) <= SLOT1_Y_TOL:
+            continue
+        slots.append((x, y))
+    return slots
+
+
 def pick_green_click(img, greens=None):
     """Click slot 1 only when that slot is green; otherwise the bottom-most green."""
     if greens is None:
@@ -153,12 +163,22 @@ def open_button_visible(img):
     return float(_is_purple(r, g, b).mean()) > 0.10
 
 
+def x1_label(img):
+    """Lowercase text on the upgrade-amount button, or ""."""
+    if img is None or isinstance(img, str):
+        return ""
+    try:
+        return " ".join(text.lower() for text, _ in ocr.read_lines(img, MILESTONE_AREA))
+    except Exception:
+        return ""
+
+
 def is_next_milestone(img):
     """True when the x1 slot reads Next milestone."""
-    if img is None:
-        return False
-    try:
-        blob = " ".join(text.lower() for text, _ in ocr.read_lines(img, MILESTONE_AREA))
-    except Exception:
-        return False
-    return "milestone" in blob
+    return "milestone" in x1_label(img)
+
+
+def is_upgrade_max(img):
+    """True when the x1 slot reads Upgrade max."""
+    blob = x1_label(img)
+    return "max" in blob and "milestone" not in blob

@@ -46,7 +46,7 @@ import temple
 import upgrades
 
 APP_NAME = "Firestone Helper"
-INTRO_TITLE = "Grubatogs Firestone Helper v1.04"
+INTRO_TITLE = "Grubatogs Firestone Helper v1.05"
 INTRO_TAGLINE = "The way idle games are meant to be played"
 INTRO_MS = 5000
 HERE = notify.HERE
@@ -69,6 +69,7 @@ def _settings_file():
 POLL_SECONDS = 0.3
 AFTER_CLICK_SECONDS = 0.6
 NEXT_MILESTONE_CLICK_WAIT = 0.8  # before each x1 click while seeking Next milestone
+INTELLIGENT_UPGRADE_SECONDS = 5.0  # buying greens this long in one go, then Upgrade max once
 REPEAT_CLICK_SECONDS = 0.03
 USER_MOUSE_PAUSE_SECONDS = 1.0
 GRABBED_MOUSE_PAUSE_SECONDS = 3.0
@@ -466,6 +467,11 @@ OPTION_HELP = {
         "Log skill clicks",
         "Only affects logging",
     ),
+    "next_milestone_upgrade": (
+        "Intelligent buy upgrades",
+        "Changes upgrade method to next milestone whenever upgrade panel is opened. "
+        "Uses upgrade max at high levels temporarily.",
+    ),
     "startup_check": (
         "Startup check",
         "After starting the game, just press ON button to clear empty icons.",
@@ -736,6 +742,7 @@ DEFAULT_SETTINGS = {
     "log_skill3_clicks": False,
     "upgrade_every_on": True,
     "upgrade_every_seconds": 15.5,
+    "upgrade_next_milestone_on": True,
     "icon_scan_p1_seconds": ICON_SCAN_P1_SECONDS,
     "icon_scan_p2_seconds": ICON_SCAN_P2_SECONDS,
     "icon_priority": {},
@@ -1112,6 +1119,7 @@ def load_settings():
     except (TypeError, ValueError):
         settings["upgrade_every_seconds"] = UPGRADE_IDLE_SECONDS
     settings["upgrade_every_seconds"] = min(999, max(0.1, round(settings["upgrade_every_seconds"], 1)))
+    settings["upgrade_next_milestone_on"] = bool(settings.get("upgrade_next_milestone_on", True))
     if (saved.get("icon_scan_p1_seconds") in (None, 15, 15.0)
             and saved.get("icon_scan_p2_seconds") in (None, 15, 15.0)):
         settings["icon_scan_p1_seconds"] = ICON_SCAN_P1_SECONDS
@@ -1449,6 +1457,9 @@ class Worker(threading.Thread):
         self.log_skill3_clicks = False
         self.upgrade_every_on = True
         self.upgrade_every_seconds = UPGRADE_IDLE_SECONDS
+        self.upgrade_next_milestone_on = True
+        self._milestone_skip_until = 0.0
+        self._milestone_checked_open = False
         self.idle_pause_on = True
         self.idle_pause_seconds = 5.0
         self.adjust_game_window = False
@@ -1504,8 +1515,6 @@ class Worker(threading.Thread):
         self.full_map_search_requested = threading.Event()
         self.grab_timers_requested = threading.Event()
         self.upgrade_x1_requested = threading.Event()
-        self.milestone_once_requested = threading.Event()
-        self._milestone_once_done = False
         self.dailies_check_requested = threading.Event()
         self.startup_check_requested = threading.Event()
         self.startup_check_on = False
@@ -2799,7 +2808,7 @@ class Worker(threading.Thread):
         return True
 
     def _run_empower(self, win):
-        """E opens the temple, then Empower now -> Confirm -> Start now -> Upgrade x1."""
+        """E opens the temple, then Empower now -> Confirm -> Start now."""
         pause = 0.2
         self._flow = (self.autoplay_on, "Automatic Play")
         self.report("status", "Automatic Play: empowering the temple")
@@ -2874,7 +2883,6 @@ class Worker(threading.Thread):
             return
         self.report("log", "Automatic Play: Start now")
         self.stopped.wait(pause)
-        self._battle_upgrade_x1()
         self._arm_empower_icon_wait(
             "Automatic Play: temple empowered, waiting for the battle icon before the next countdown"
         )
@@ -2908,7 +2916,7 @@ class Worker(threading.Thread):
         self.report("log", f"Automatic Play: stop at level is now {nxt} (+{bump})")
 
     def _battle_upgrade_x1(self):
-        """Wait for battle, then click Upgrades once and Upgrade x1 three times."""
+        """Debug: wait for battle, open Upgrades, then click x1 until Next milestone."""
         _, label = self._flow
         img, on_battle = self._wait_for(_on_battle, 8)
         if not on_battle:
@@ -2917,27 +2925,11 @@ class Worker(threading.Thread):
         self._request_icon_scan()
         self._click_upgrade_x1()
 
-    def _run_milestone_once(self):
-        """Once after ON: open Upgrades and click x1 until the button says Next milestone."""
-        self._milestone_once_done = True
-        prev = self._flow
-        self._flow = (self.upgrades_on, "Upgrades")
-        try:
-            _img, hud = self._wait_for(_on_battle_hud, 8)
-            if not hud:
-                self.report("log", "Upgrades: not on the battle screen")
-                return
-            self._click_upgrade_x1()
-        finally:
-            if self._flow and self._flow[1] == "Upgrades":
-                self._flow = prev
-
     def _click_upgrade_x1(self):
-        """Wait for the Upgrades button on battle, click it, then click x1 until Next milestone."""
-        flag, label = self._flow
+        """Open Upgrades if needed, then click x1 until the button says Next milestone."""
+        _flag, label = self._flow
         if not self._work_alive():
             return
-        self._milestone_once_done = True
         self.report("log", f"{label}: waiting for Upgrades button")
         img, visible = self._wait_for(upgrades.open_button_visible, 16)
         if not self._work_alive():
@@ -2957,28 +2949,174 @@ class Worker(threading.Thread):
             if not upgrades.panel_open(upgrades.find_buttons(img)):
                 self.report("log", f"{label}: no Upgrades button")
                 return
-        self.report("log", f"{label}: Upgrade x1 until Next milestone")
-        for n in range(6):
-            if not self._work_alive():
-                return
+        self._set_next_milestone_mode()
+
+    def _arm_next_milestone(self, img):
+        """Once per open panel, click x1 until it reads Next milestone.
+
+        None: nothing to do. True: the button reads Next milestone. False: gave up
+        and left the panel (back on battle, check paused).
+        """
+        if not self.upgrade_next_milestone_on:
+            self._milestone_checked_open = True
+            return None
+        if time.monotonic() < self._milestone_skip_until:
+            return None
+        if self._milestone_checked_open:
+            return None
+        if img is None or isinstance(img, str) or not upgrades.panel_open(upgrades.find_buttons(img)):
+            return None
+        prev = self._flow
+        self._flow = (self.upgrades_on, "Upgrades")
+        try:
+            return self._set_next_milestone_mode()
+        finally:
+            self._flow = prev
+
+    def _set_next_milestone_mode(self):
+        """Click Upgrade x1 until it reads Next milestone. The panel is already open."""
+        prev = self._flow
+        flag, label = prev if prev else (None, "")
+        swapped = False
+        if flag is None or not flag.is_set():
+            self._flow = (self.upgrades_on, "Upgrades")
+            label = "Upgrades"
+            swapped = True
+        try:
             _, snap = self._snapshot()
             if snap is not None and not isinstance(snap, str) and upgrades.is_next_milestone(snap):
-                self.report("log", f"{label}: Next milestone after {n} click(s)")
-                return
+                self._milestone_checked_open = True
+                return True
+            clicks = 0
+            found = False
+            for n in range(6):
+                if not self._work_alive():
+                    break
+                self.stopped.wait(NEXT_MILESTONE_CLICK_WAIT)
+                if not self._step_click(UPGRADE_X1_CLICK, "Upgrade x1", pause=False):
+                    break
+                clicks += 1
+                self.stopped.wait(0.5)
+                _, snap = self._snapshot()
+                if snap is not None and not isinstance(snap, str) and upgrades.is_next_milestone(snap):
+                    found = True
+                    break
+            if clicks:
+                self.report("log", f"{label}: Upgrade x1 until Next milestone ({clicks}x)")
+            if found:
+                self._milestone_checked_open = True
+                return True
+            if clicks < 6:
+                return False
+            self.report("log", f"{label}: Next milestone not seen after 6 clicks, ESC to battle")
+            self._esc_until_battle(label)
+            self._milestone_skip_until = time.monotonic() + UPGRADE_HARD_FAIL_PAUSE
+            self._milestone_checked_open = False
+            self.report("log", f"{label}: Next milestone skipped for 2 minutes")
+            return False
+        finally:
+            if swapped:
+                self._flow = prev
+
+    def _set_upgrade_max_mode(self):
+        """Click Upgrade x1 until it reads Upgrade max. The panel is already open."""
+        label = "Upgrades"
+        _, snap = self._snapshot()
+        if snap is not None and not isinstance(snap, str) and upgrades.is_upgrade_max(snap):
+            return True
+        clicks = 0
+        found = False
+        for n in range(6):
+            if not self._work_alive():
+                break
             self.stopped.wait(NEXT_MILESTONE_CLICK_WAIT)
             if not self._step_click(UPGRADE_X1_CLICK, "Upgrade x1", pause=False):
-                return
-            self.report("log", f"{label}: Upgrade x1 {n + 1}")
+                break
+            clicks += 1
             self.stopped.wait(0.5)
-        _, snap = self._snapshot()
-        if snap is not None and not isinstance(snap, str) and upgrades.is_next_milestone(snap):
-            self.report("log", f"{label}: Next milestone after 6 click(s)")
+            _, snap = self._snapshot()
+            if snap is not None and not isinstance(snap, str) and upgrades.is_upgrade_max(snap):
+                found = True
+                break
+        if clicks:
+            self.report("log", f"{label}: Upgrade x1 until Upgrade max ({clicks}x)")
+        if found:
+            return True
+        if clicks < 6:
+            return False
+        self.report("log", f"{label}: Upgrade max not seen after 6 clicks")
+        return False
+
+    def _click_each_green_once(self):
+        """Click each upgrade row once. The panel is already on Upgrade max."""
+        win, img = self._snapshot()
+        if win is None or img is None or isinstance(img, str):
             return
-        self.report("log", f"{label}: Next milestone not seen after 6 clicks, ESC to battle")
-        self._esc_until_battle(label)
+        slots = upgrades.upgrade_slots(img)
+        if not slots:
+            self.report("log", "Upgrades: Upgrade max, no green buttons")
+            return
+        self.report("log", "Upgrades: Upgrade max, clicking every green once")
+        seen = []
+        for x, y in slots:
+            if not self._work_alive() or not self.upgrades_on.is_set():
+                return
+            if any(abs(y - py) <= upgrades.SLOT1_Y_TOL and abs(x - px) <= 20
+                   for px, py in seen):
+                continue
+            if not self._click(win, x, y, "Upgrade", "buying upgrades", fast=True, restore=False):
+                return
+            seen.append((x, y))
+            win, _ = self._snapshot()
+            if win is None:
+                return
+
+    def _esc_upgrades_panel(self):
+        """Send one ESC and wait until the upgrades panel is closed."""
+        win, img = self._snapshot()
+        hwnd = None if win is None else win.hwnd
+        if img is not None and not isinstance(img, str):
+            if not upgrades.panel_open(upgrades.find_buttons(img)):
+                return True
+        capture.press_escape(hwnd)
+        self.report("log", "Upgrades: ESC")
+        for _ in range(6):
+            if self.stopped.is_set() or not self._work_alive():
+                return False
+            self.stopped.wait(0.25)
+            win, img = self._snapshot()
+            if img is None or isinstance(img, str):
+                return False
+            if not upgrades.panel_open(upgrades.find_buttons(img)):
+                self.report("log", "Upgrades: panel closed")
+                return True
+        self.report("log", "Upgrades: panel still open after ESC")
+        return False
+
+    def _intelligent_upgrade_max(self, original):
+        """5s of buying in this loop: Upgrade max, click each green once, ESC."""
+        prev = self._flow
+        flag = prev[0] if prev else None
+        swapped = False
+        if flag is None or not flag.is_set():
+            self._flow = (self.upgrades_on, "Upgrades")
+            swapped = True
+        try:
+            self.report("log", "Upgrades: 5 seconds of buying, switching to Upgrade max")
+            self.report("status", "Upgrade max")
+            if self._set_upgrade_max_mode():
+                self._click_each_green_once()
+            self.report("status", "Upgrades: ESC to battle")
+            self._esc_upgrades_panel()
+            return POLL_SECONDS
+        finally:
+            capture.restore_cursor(original)
+            self._last_cursor = original
+            if swapped:
+                self._flow = prev
 
     def _run_after_empower(self):
-        """Dev: last section of empower — battle screen, Upgrades 1x, then (1050, 720) x3."""
+        """Dev: open Upgrades and click x1 until Next milestone."""
         run = threading.Event()
         run.set()
         prev = self._flow
@@ -2999,8 +3137,8 @@ class Worker(threading.Thread):
         self.full_map_search_requested.clear()
         self._map_v10_full_search = False
         self.upgrade_x1_requested.clear()
-        self.milestone_once_requested.clear()
-        self._milestone_once_done = False
+        self._milestone_skip_until = 0.0
+        self._milestone_checked_open = False
         self._push_more_until = None
         self._failsafe_busy = False
         self._failsafe_retry = False
@@ -3104,16 +3242,6 @@ class Worker(threading.Thread):
                 self.startup_check_requested.clear()
                 self._run_startup_check(win, img)
                 return POLL_SECONDS
-        if self.milestone_once_requested.is_set() and not self.startup_check_requested.is_set():
-            if self._milestone_once_done or not self.upgrades_on.is_set():
-                self.milestone_once_requested.clear()
-            elif win is None or img is None or isinstance(img, str):
-                self.report("status", "Upgrades: waiting for Firestone")
-                return 1.0
-            else:
-                self.milestone_once_requested.clear()
-                self._run_milestone_once()
-                return POLL_SECONDS
         if self.dailies_check_requested.is_set():
             if win is None or img is None or isinstance(img, str):
                 self.report("log", "Dailies: Firestone window not readable")
@@ -3133,6 +3261,8 @@ class Worker(threading.Thread):
         icons_hud = on_battle or panel_open
         if panel_open:
             self._upgrade_open_fails = 0
+        else:
+            self._milestone_checked_open = False
         now = time.monotonic()
         if self._maybe_failsafe_stuck(win, img, icons_hud, now):
             return POLL_SECONDS
@@ -3226,6 +3356,19 @@ class Worker(threading.Thread):
                 self._run_push_more(win)
                 return POLL_SECONDS
 
+        if (self.upgrades_on.is_set() and panel_open
+                and not self._milestone_checked_open):
+            acted = self._arm_next_milestone(img)
+            if acted is False:
+                return POLL_SECONDS
+            if acted:
+                win, img = self._snapshot()
+                if win is None or img is None or isinstance(img, str):
+                    return 1.0
+                panel_open = upgrades.panel_open(upgrades.find_buttons(img))
+                on_battle = _on_battle(img)
+                icons_hud = on_battle or panel_open
+
         if self.upgrades_on.is_set() and time.monotonic() >= self._next_upgrade_check:
             if not panel_open:
                 return self._handle_closed_panel(win, on_battle)
@@ -3286,9 +3429,12 @@ class Worker(threading.Thread):
 
         Click slot 1 when that slot is green; otherwise start from the bottom.
         Cursor stays on the greens for the whole run; it is restored when greens are gone.
+        With Intelligent buy upgrades, 5 seconds of buying in this loop switch to Upgrade max.
         """
         original = capture.cursor_pos()
         moved = False
+        buy_started = None
+        burst = 10
         while buttons and self.upgrades_on.is_set() and not self.stopped.is_set():
             if self._work_gen != self._run_id:
                 break
@@ -3303,7 +3449,7 @@ class Worker(threading.Thread):
                 self.report("status", self._user_busy_message("buying upgrades"))
                 return POLL_SECONDS
             sx, sy = win.to_screen(x, y)
-            if not capture.burst_left_click(sx, sy, times=10, restore=False, abort_if_moved=True):
+            if not capture.burst_left_click(sx, sy, times=burst, restore=False, abort_if_moved=True):
                 self._last_cursor = capture.cursor_pos()
                 self._user_busy_until = time.monotonic() + (
                     self._idle_pause_len() if self.idle_pause_on else GRABBED_MOUSE_PAUSE_SECONDS)
@@ -3311,6 +3457,12 @@ class Worker(threading.Thread):
                 return POLL_SECONDS
             moved = True
             self._last_cursor = capture.cursor_pos()
+            if self.upgrade_next_milestone_on:
+                now = time.monotonic()
+                if buy_started is None:
+                    buy_started = now
+                if now - buy_started >= INTELLIGENT_UPGRADE_SECONDS:
+                    return self._intelligent_upgrade_max(original)
             win, img = self._snapshot()
             if win is None:
                 capture.restore_cursor(original)
@@ -3348,6 +3500,13 @@ class Worker(threading.Thread):
         """Panel is open. Buy greens, or wait out the normal upgrade interval."""
         self._upgrade_open_fails = 0
         self._next_open_attempt = 0.0
+        acted = self._arm_next_milestone(img)
+        if acted is False:
+            return POLL_SECONDS
+        if acted:
+            win, img = self._snapshot()
+            if win is None or img is None or isinstance(img, str):
+                return POLL_SECONDS
         buttons = upgrades.find_green_upgrades(img)
         if buttons:
             self.report("status", "Buying upgrades")
@@ -3393,6 +3552,13 @@ class Worker(threading.Thread):
         win, img = self._snapshot()
         if win is None or img is None or isinstance(img, str):
             return POLL_SECONDS
+        acted = self._arm_next_milestone(img)
+        if acted is False:
+            return POLL_SECONDS
+        if acted:
+            win, img = self._snapshot()
+            if win is None or img is None or isinstance(img, str):
+                return POLL_SECONDS
         buttons = upgrades.find_green_upgrades(img)
         if buttons:
             self._upgrade_open_fails = 0
@@ -6822,7 +6988,6 @@ class Worker(threading.Thread):
             return
         if not self._work_alive():
             return
-        self._battle_upgrade_x1()
         self.report("log", "Startup: done")
 
     def _startup_battle_icon_scan(self):
@@ -7035,12 +7200,19 @@ class Worker(threading.Thread):
         return self._dailies_close_times(1)
 
     def _run_daily_scarab_chest(self, icon):
-        """Click the battle icon, then X back to battle. Do not open chests."""
+        """Click the battle icon, wait 0.4s, then ESC back to battle. Do not open chests."""
         self._dailies_step("opening Scarab Chest")
-        if not self._click_icon(icon, "Scarab Chest icon"):
+        win, _ = self._snapshot()
+        hwnd = None if win is None else win.hwnd
+        if not self._click_icon(icon, "Scarab Chest icon", adjust=False):
             return False
         self.report("log", "Dailies: Scarab Chest opened, returning to battle")
-        return self._dailies_close_times(None)
+        if self.stopped.wait(0.4) or not self._work_alive():
+            return False
+        capture.press_escape(hwnd)
+        self.report("log", "Dailies: ESC")
+        self.stopped.wait(0.45)
+        return self._esc_until_battle("Dailies")
 
     def _run_daily_icon(self, label, icon, extra_find, x_times):
         self._dailies_step(f"opening {label}")
@@ -7151,8 +7323,6 @@ class Worker(threading.Thread):
         else:
             self.report("log", "Dailies: stopped after 30 checks")
         self._mark_dailies_clocks_now()
-        if run.is_set() and not self.stopped.is_set():
-            self._battle_upgrade_x1()
 
     # --- clicking --------------------------------------------------------
 
@@ -7485,6 +7655,8 @@ class App:
         self.worker.upgrade_every_on = bool(self.settings.get("upgrade_every_on", True))
         self.worker.upgrade_every_seconds = float(
             self.settings.get("upgrade_every_seconds") or UPGRADE_IDLE_SECONDS)
+        self.worker.upgrade_next_milestone_on = bool(
+            self.settings.get("upgrade_next_milestone_on", True))
         self.worker.icon_scan_p1_seconds = float(
             self.settings.get("icon_scan_p1_seconds") or ICON_SCAN_P1_SECONDS)
         self.worker.icon_scan_p2_seconds = float(
@@ -8354,6 +8526,13 @@ class App:
         tk.Label(
             buy_every_row, text="seconds", bg=PANEL_BG, fg=FG, font=("Segoe UI", 9),
         ).pack(side="left")
+        self._upgrade_next_milestone_on = tk.BooleanVar(
+            value=bool(self.settings.get("upgrade_next_milestone_on", True)))
+        self._make_check(
+            buy, "Intelligent buy upgrades", self._upgrade_next_milestone_on,
+            command=self._buy_upgrades_options_changed,
+            info="next_milestone_upgrade",
+        ).pack(fill="x", padx=12, pady=(0, 4))
         self._skill3_on = tk.BooleanVar(value=self.settings["skill3_on"])
         skill3_secs = self.settings["skill3_every_seconds"]
         skill3_shown = str(int(skill3_secs)) if skill3_secs == int(skill3_secs) else str(skill3_secs)
@@ -9599,6 +9778,7 @@ class App:
 
     def _buy_upgrades_options_changed(self, _event=None):
         self.settings["upgrade_every_on"] = bool(self._upgrade_every_on.get())
+        self.settings["upgrade_next_milestone_on"] = bool(self._upgrade_next_milestone_on.get())
         try:
             seconds = min(999, max(0.1, float(
                 str(self._upgrade_every_seconds.get()).strip().replace(",", ".")
@@ -9611,6 +9791,9 @@ class App:
         self._upgrade_every_seconds.set(shown)
         self.worker.upgrade_every_on = self.settings["upgrade_every_on"]
         self.worker.upgrade_every_seconds = seconds
+        self.worker.upgrade_next_milestone_on = self.settings["upgrade_next_milestone_on"]
+        if self.worker.upgrade_next_milestone_on:
+            self.worker._milestone_checked_open = False
         self.worker._next_upgrade_check = 0.0
         save_settings(self.settings)
 
@@ -11915,8 +12098,6 @@ class App:
                 self.toggle(key_id, True, log=False)
             else:
                 self.toggle(key_id, True)
-        if UPGRADES_KEY in members:
-            self.worker.milestone_once_requested.set()
         if battle:
             self.write_log("Battle-Icons ON")
 

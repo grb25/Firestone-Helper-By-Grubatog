@@ -7,7 +7,7 @@ It is made for the Windows Steam and Epic clients.
 -Adventure button style -> PC (Legacy) (Game options - Gameplay).
 -Use default button binds.
 
-The current program is `Release/Firestone Helper by Grubatog v1.06.exe`.
+The current program is `Release/Firestone Helper by Grubatog v1.07.exe`.
 
 Before you rely on mapping, open **Map placement** inside the program and match the in-game map to the picture shown there.
 

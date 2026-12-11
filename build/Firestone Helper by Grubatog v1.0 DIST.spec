@@ -29,7 +29,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='Firestone Helper by Grubatog v1.06 DIST',
+    name='Firestone Helper by Grubatog v1.07 DIST',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

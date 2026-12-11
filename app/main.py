@@ -46,7 +46,7 @@ import temple
 import upgrades
 
 APP_NAME = "Firestone Helper"
-INTRO_TITLE = "Grubatogs Firestone Helper v1.06"
+INTRO_TITLE = "Grubatogs Firestone Helper v1.07"
 INTRO_TAGLINE = "The way idle games are meant to be played"
 INTRO_MS = 5000
 HERE = notify.HERE
@@ -405,6 +405,11 @@ OPTION_HELP = {
         "Robust search",
         "Backup search for map missions if something is missed.",
     ),
+    "start_mission_y_fix": (
+        "Start Mission coordinate fixing Y",
+        "Do not use this if everything works. If map Start Mission button is clicking "
+        "to wrong place, use this value to adjust the click + or -",
+    ),
     "show_level": (
         "Show current level",
         "Show the current campaign level on the Automatic Play button.",
@@ -730,6 +735,8 @@ DEFAULT_SETTINGS = {
     "map_short_scout": True,
     "map_short_order": list(MAP_SHORT_MISSION_KEYS),
     "map_robust_search": True,
+    "start_mission_y_fix_on": False,
+    "start_mission_y_fix": 0,
     "map_accel_ends_at": 0,
     "map_mission_ends_at": 0,
     "guardian_slot": 0,
@@ -1072,6 +1079,12 @@ def load_settings():
     settings["map_short_order"] = _normalize_map_v10_order(
         settings.get("map_short_order"), MAP_SHORT_MISSION_KEYS)
     settings["map_robust_search"] = bool(settings.get("map_robust_search", True))
+    settings["start_mission_y_fix_on"] = bool(settings.get("start_mission_y_fix_on", False))
+    try:
+        settings["start_mission_y_fix"] = int(settings.get("start_mission_y_fix") or 0)
+    except (TypeError, ValueError):
+        settings["start_mission_y_fix"] = 0
+    settings["start_mission_y_fix"] = min(500, max(-500, settings["start_mission_y_fix"]))
     try:
         settings["map_accel_ends_at"] = float(settings.get("map_accel_ends_at") or 0)
     except (TypeError, ValueError):
@@ -1537,6 +1550,8 @@ class Worker(threading.Thread):
         self.map_short_search = {kind: True for kind, _ in MAP_SHORT_MISSION_TYPES}
         self.map_short_order = list(MAP_SHORT_MISSION_KEYS)
         self.map_robust_search = True
+        self.start_mission_y_fix_on = False
+        self.start_mission_y_fix = 0
         self._short_blocked = []            # (view, x, y) started / in-progress short pins
         self._short_blocked_cycle = 0.0     # map clock end when the first pin was blocked
         self._short_blocked_until = 0.0     # fallback expiry when the clock was unknown
@@ -4785,7 +4800,16 @@ class Worker(threading.Thread):
         _, result = self._wait_for(_after_pin, start_wait)
         if result and result[0] == "start":
             self._mapping_step("starting the mission")
-            if not self._step_click(result[1], "Start mission button"):
+            point = result[1]
+            if self.start_mission_y_fix_on:
+                dy = int(self.start_mission_y_fix or 0)
+                point = (point[0], point[1] + dy)
+                if dy:
+                    self.report(
+                        "log",
+                        f"Mapping: Start mission Y {dy:+d} -> {point[0]},{point[1]}",
+                    )
+            if not self._step_click(point, "Start mission button"):
                 return None, None
             self.report("log", f"Mapping: started {choice}")
             _, img = self._snapshot()
@@ -7686,6 +7710,9 @@ class App:
         }
         self.worker.map_short_order = list(self.settings["map_short_order"])
         self.worker.map_robust_search = bool(self.settings.get("map_robust_search", True))
+        self.worker.start_mission_y_fix_on = bool(
+            self.settings.get("start_mission_y_fix_on", False))
+        self.worker.start_mission_y_fix = int(self.settings.get("start_mission_y_fix") or 0)
         self._sync_long_pin_icons()
         if self.settings.get("accelerated_research"):
             self.worker.accelerated_on.set()
@@ -8700,6 +8727,26 @@ class App:
             relief="flat", bd=0, cursor="hand2", padx=8, pady=3,
         ).pack(side="left")
         self._option_info_btn(place_row, "map_placement").pack(side="right")
+        fix_row = tk.Frame(mapping_opts, bg=PANEL_BG)
+        fix_row.pack(fill="x", padx=12, pady=(0, 8))
+        self._start_mission_y_on = tk.BooleanVar(
+            value=bool(self.settings.get("start_mission_y_fix_on", False)))
+        self._start_mission_y = tk.StringVar(
+            value=str(self.settings.get("start_mission_y_fix", 0)))
+        y_entry = tk.Entry(
+            fix_row, textvariable=self._start_mission_y, width=5, font=("Segoe UI", 9),
+            bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat",
+            highlightthickness=1, highlightbackground=ACCENT_DIM, highlightcolor=ACCENT,
+        )
+        self._option_info_btn(fix_row, "start_mission_y_fix").pack(side="right")
+        self._make_check(
+            fix_row, "Start Mission coordinate fixing Y", self._start_mission_y_on,
+            command=self._start_mission_y_changed,
+        ).pack(side="left")
+        y_entry.pack(side="left", padx=(6, 0))
+        y_entry.bind("<FocusOut>", self._start_mission_y_changed)
+        y_entry.bind("<Return>", self._start_mission_y_changed)
+        y_entry.bind("<Escape>", lambda e: self.root.focus_set())
         tk.Frame(mapping_opts, bg=PANEL_BG, height=4).pack()
         self._refresh_map_option_timers()
 
@@ -11203,6 +11250,20 @@ class App:
         on = bool(self._map_robust_on.get())
         self.settings["map_robust_search"] = on
         self.worker.map_robust_search = on
+        save_settings(self.settings)
+
+    def _start_mission_y_changed(self, _event=None):
+        on = bool(self._start_mission_y_on.get())
+        try:
+            dy = int(str(self._start_mission_y.get()).strip() or 0)
+        except ValueError:
+            dy = int(self.settings.get("start_mission_y_fix") or 0)
+        dy = min(500, max(-500, dy))
+        self._start_mission_y.set(str(dy))
+        self.settings["start_mission_y_fix_on"] = on
+        self.settings["start_mission_y_fix"] = dy
+        self.worker.start_mission_y_fix_on = on
+        self.worker.start_mission_y_fix = dy
         save_settings(self.settings)
 
     def _mission_order(self, kind):

@@ -279,54 +279,88 @@ def _plain_word(text):
     return (text or "").lower().strip(".,!:;\"'`")
 
 
-def _start_mission_words(words):
-    """Box around the words Start and mission. Restart and Start time do not count."""
+def _start_mission_pair(words):
+    """(start box, mission box). Restart and Start time do not count."""
     for i, (text, box) in enumerate(words):
         if _plain_word(text) != "start":
             continue
         if i + 1 >= len(words) or not _plain_word(words[i + 1][0]).startswith("mission"):
             continue
-        mission = words[i + 1][1]
-        return (
-            min(box[0], mission[0]), min(box[1], mission[1]),
-            max(box[2], mission[2]), max(box[3], mission[3]),
-        )
+        return box, words[i + 1][1]
     return None
 
 
-def _overlaps(a, b):
-    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
-
-
-def _solid_start_button(img, box):
-    """True when those words sit on a green pill. Green lettering on the panel does not."""
-    x0, y0, x1, y1 = (int(v) for v in box)
-    pad = 8
-    area = (
-        max(0, x0 - pad), max(0, y0 - pad),
-        min(img.width, x1 + pad), min(img.height, y1 + pad),
+def _start_mission_words(words):
+    """Box around the words Start and mission. Restart and Start time do not count."""
+    pair = _start_mission_pair(words)
+    if not pair:
+        return None
+    start, mission = pair
+    return (
+        min(start[0], mission[0]), min(start[1], mission[1]),
+        max(start[2], mission[2]), max(start[3], mission[3]),
     )
-    if area[2] - area[0] < 8 or area[3] - area[1] < 8:
-        return False
+
+
+def _boxes_overlap(a, b, pad=8):
+    return a[0] - pad < b[2] and b[0] < a[2] + pad and a[1] - pad < b[3] and b[1] < a[3] + pad
+
+
+def _white_ink(img, box, minimum=12):
+    """True when the box holds white letter pixels. Green lettering does not."""
+    x0, y0, x1, y1 = (int(v) for v in box)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1 = min(img.width, max(x0 + 1, x1))
+    y1 = min(img.height, max(y0 + 1, y1))
+    a = np.asarray(img.crop((x0, y0, x1, y1)).convert("RGB"), dtype=np.int16)
+    return int((a.min(axis=2) > 190).sum()) >= minimum
+
+
+def _green_pills(img, area, min_w=80, min_h=28, fill=0.55):
+    """Solid green buttons. Sparse green lettering stays under the fill."""
     r, g, b = _crop(_rgb(img), area)
-    green = _okay_green(r, g, b)
-    if float(green.mean()) <= 0.33:
-        return False
-    found = blobs(green, area[:2], min_w=80, min_h=28)
-    return any(_overlaps(box, blob) for blob in found)
+    mask = _okay_green(r, g, b)
+    ox, oy = area[0], area[1]
+    height, width = mask.shape
+    pills = []
+    for box in blobs(mask, (ox, oy), min_w=min_w, min_h=min_h):
+        x0 = max(0, int(box[0]) - ox)
+        y0 = max(0, int(box[1]) - oy)
+        x1 = min(width, int(box[2]) - ox)
+        y1 = min(height, int(box[3]) - oy)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        if float(mask[y0:y1, x0:x1].mean()) >= fill:
+            pills.append(box)
+    return pills
 
 
 def find_start_button(img):
-    """Green Start mission pill. Click the two words, and only on a solid green button."""
+    """White Start mission on a solid green pill. Click the pill, not green lettering."""
     try:
         lines = ocr.read_word_lines(img, POPUP_AREA)
     except Exception:
         return None
+    pairs = []
     for words in lines:
-        box = _start_mission_words(words)
-        if box and _solid_start_button(img, box):
-            return center(box)
-    return None
+        pair = _start_mission_pair(words)
+        if not pair:
+            continue
+        start_box, mission_box = pair
+        if _white_ink(img, start_box) and _white_ink(img, mission_box):
+            pairs.append(pair)
+    if not pairs:
+        return None
+    hits = [
+        pill for pill in _green_pills(img, POPUP_AREA)
+        if _white_ink(img, pill, minimum=20) and any(
+            _boxes_overlap(start_box, pill) and _boxes_overlap(mission_box, pill)
+            for start_box, mission_box in pairs
+        )
+    ]
+    if not hits:
+        return None
+    return center(max(hits, key=lambda bx: (bx[2] - bx[0]) * (bx[3] - bx[1])))
 
 
 def is_busy_mission_popup(img):
